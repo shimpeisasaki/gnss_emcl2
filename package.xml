@@ -1,23 +1,41 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>gnss_emcl2</name>
-  <version>2.0.0</version>
-  <description>Nav2 AMCL localization with GNSS antenna position observations.</description>
+  <version>2.1.0</version>
+  <description>EMCL2 localization, requested recovery, and continuous probabilistic GNSS fusion.</description>
   <maintainer email="mimiguel@ing.uc3m.es">Miguel Ángel de Miguel</maintainer>
+  <author email="ryuichiueda@gmail.com">Ryuichi Ueda</author>
+  <license>LGPL-3.0-or-later</license>
   <license>LGPL-2.1-or-later</license>
+  <license>Apache-2.0</license>
+  <license>BSD-3-Clause</license>
   <license>CC-BY-4.0</license>
 
-  <buildtool_depend>ament_cmake</buildtool_depend>
-  <depend>eigen</depend>
+  <buildtool_depend>ament_cmake_auto</buildtool_depend>
+  <depend>emcl2_msgs</depend>
   <depend>geometry_msgs</depend>
-  <depend>nav2_amcl</depend>
-  <depend>nav2_util</depend>
+  <depend>nav_msgs</depend>
+  <depend>nav2_msgs</depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>tf2_msgs</depend>
   <depend>tf2_ros</depend>
+
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <exec_depend>nav2_map_server</exec_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>ament_index_python</test_depend>
+  <test_depend>gnss2map</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>ublox_nav_sat_fix_hp_node</test_depend>
+  <test_depend>ublox_ubx_msgs</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

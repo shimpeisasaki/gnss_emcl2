@@ -1,545 +1,518 @@
-/*
- *  Copyright (c) 2008, Willow Garage, Inc.
- *  All rights reserved.
- *
- *  This library is free software; you can redistribute it and/or
- *  modify it under the terms of the GNU Lesser General Public
- *  License as published by the Free Software Foundation; either
- *  version 2.1 of the License, or (at your option) any later version.
- *
- *  This library is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- *  Lesser General Public License for more details.
- *
- *  You should have received a copy of the GNU Lesser General Public
- *  License along with this library; if not, write to the Free Software
- *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
- *
- */
+// SPDX-FileCopyrightText: 2022 Ryuichi Ueda ryuichiueda@gmail.com
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// CAUTION: Some lines came from amcl (LGPL).
 
-/* Author: Brian Gerkey */
+#include "gnss_emcl2/gnss_emcl2_node.h"
 
+#include "gnss_emcl2/LikelihoodFieldMap.h"
+#include "gnss_emcl2/OdomModel.h"
+#include "gnss_emcl2/Pose.h"
+#include "gnss_emcl2/Scan.h"
+
+#include <rclcpp/node_interfaces/node_topics_interface.hpp>
+
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+
+#include <tf2/LinearMath/Transform.h>
+#include <tf2/convert.h>
+#include <tf2/time.h>
+#include <tf2/utils.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/create_timer_ros.h>
+#include <tf2_ros/message_filter.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
+
+#include <memory>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <deque>
-#include <optional>
-#include <random>
-#include <vector>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
 
-#include <Eigen/Cholesky>
-#include <Eigen/Eigenvalues>
-#include "geometry_msgs/msg/pose_array.hpp"
-#include "nav2_amcl/amcl_node.hpp"
-#include "nav2_util/geometry_utils.hpp"
-#include "nav2_util/string_utils.hpp"
-
-namespace
+namespace gnss_emcl2
 {
-using namespace std::chrono_literals;
-using Pose = geometry_msgs::msg::PoseWithCovarianceStamped;
-using Clock = std::chrono::steady_clock;
-using nav2_util::CallbackReturn;
-constexpr double kPi = 3.14159265358979323846;
-
-Eigen::Rotation2Dd rotation(double yaw)
+EMcl2Node::EMcl2Node()
+: Node("gnss_emcl2"),
+  ros_clock_(RCL_SYSTEM_TIME),
+  init_pf_(false),
+  init_request_(false),
+  initialpose_receive_(false),
+  simple_reset_request_(false),
+  scan_receive_(false),
+  map_receive_(false)
 {
-  return Eigen::Rotation2Dd(yaw);
+	// declare ros parameters
+	declareParameter();
+	initCommunication();
+	initRecovery();
 }
 
-class GnssEmcl2 : public nav2_amcl::AmclNode
+EMcl2Node::~EMcl2Node() {}
+
+void EMcl2Node::declareParameter()
 {
-public:
-  GnssEmcl2()
-  {
-    rcl_interfaces::msg::ParameterDescriptor fixed;
-    fixed.read_only = true;
-    enabled_ = declare_parameter("use_gnss", true, fixed);
-    antenna_frame_ = declare_parameter<std::string>("gnss_antenna_frame", "gnss_antenna_link", fixed);
-    max_age_ = declare_parameter("gnss_max_age", 1.0, fixed);
-    min_interval_ = declare_parameter("gnss_min_interval", 0.5, fixed);
-    reliability_prior_ = declare_parameter("gnss_reliability_prior", 0.8, fixed);
-    reliability_time_ = declare_parameter("gnss_reliability_time_constant", 3.0, fixed);
-    odom_sigma_ = declare_parameter("gnss_odom_displacement_sigma", 0.25, fixed);
-    degraded_sigma_ = declare_parameter("gnss_degraded_displacement_sigma", 3.0, fixed);
-    sigma_floor_ = declare_parameter("gnss_sigma_floor", 0.25, fixed);
-    lidar_scale_ = declare_parameter("gnss_lidar_scale", 200.0, fixed);
-    max_injection_ = declare_parameter("gnss_max_injection_probability", 0.01, fixed);
-  }
+	this->declare_parameter("global_frame_id", std::string("map"));
+	this->declare_parameter("footprint_frame_id", std::string("base_footprint"));
+	this->declare_parameter("odom_frame_id", std::string("odom"));
+	this->declare_parameter("base_frame_id", std::string("base_link"));
 
-protected:
-  CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override
-  {
-    const double positive[] = {max_age_, min_interval_, reliability_time_, odom_sigma_,
-      degraded_sigma_, sigma_floor_, lidar_scale_};
-    if (std::any_of(std::begin(positive), std::end(positive), [](double value) {
-      return !std::isfinite(value) || value <= 0.0;
-    }) || !(reliability_prior_ > 0.0 && reliability_prior_ < 1.0) ||
-      !std::isfinite(max_injection_) || max_injection_ < 0.0 || max_injection_ > 1.0 ||
-      (enabled_ && antenna_frame_.empty()))
-    {
-      RCLCPP_ERROR(get_logger(), "Invalid GNSS parameters");
-      return CallbackReturn::FAILURE;
-    }
-    const auto result = AmclNode::on_configure(state);
-    if (result != CallbackReturn::SUCCESS) {
-      return result;
-    }
-    connectScan();
-    legacy_cloud_ = create_publisher<geometry_msgs::msg::PoseArray>(
-      "particlecloud", rclcpp::QoS(2));
-    if (enabled_) {
-      gnss_sub_ = create_subscription<Pose>(
-        "gnss/map_pose", rclcpp::SensorDataQoS(),
-        [this](Pose::ConstSharedPtr msg) {receiveGnss(*msg);});
-    }
-    return result;
-  }
+	this->declare_parameter("odom_freq", 20);
+	this->declare_parameter("transform_tolerance", 0.2);
 
-  CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override
-  {
-    legacy_cloud_->on_activate();
-    const auto result = AmclNode::on_activate(state);
-    // Nav2 may rebuild the scan filter on parameter changes. Reinstall our callback.
-    if (result == CallbackReturn::SUCCESS) {
-      dyn_params_handler_.reset();
-      dyn_params_handler_ = add_on_set_parameters_callback(
-        [this](const std::vector<rclcpp::Parameter> & parameters) {
-          std::lock_guard<std::recursive_mutex> lock(mutex_);
-          auto result = dynamicParametersCallback(parameters);
-          if (result.successful) {
-            connectScan();
-          }
-          return result;
-        });
-    }
-    return result;
-  }
+	this->declare_parameter("laser_min_range", 0.0);
+	this->declare_parameter("laser_max_range", 100000000.0);
+	this->declare_parameter("scan_increment", 1);
 
-  CallbackReturn on_deactivate(const rclcpp_lifecycle::State & state) override
-  {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const auto result = AmclNode::on_deactivate(state);
-    legacy_cloud_->on_deactivate();
-    clearGnss();
-    return result;
-  }
+	this->declare_parameter("initial_pose_x", 0.0);
+	this->declare_parameter("initial_pose_y", 0.0);
+	this->declare_parameter("initial_pose_a", 0.0);
 
-  CallbackReturn on_cleanup(const rclcpp_lifecycle::State & state) override
-  {
-    gnss_sub_.reset();
-    clearGnss();
-    const auto result = AmclNode::on_cleanup(state);
-    legacy_cloud_.reset();
-    return result;
-  }
+	this->declare_parameter("num_particles", 500);
+	this->declare_parameter("alpha_threshold", 0.5);
+	this->declare_parameter("expansion_radius_position", 0.1);
+	this->declare_parameter("expansion_radius_orientation", 0.2);
+	this->declare_parameter("extraction_rate", 0.1);
+	this->declare_parameter("range_threshold", 0.1);
+	this->declare_parameter("sensor_reset", false);
 
-private:
-  struct Fix
-  {
-    rclcpp::Time stamp;
-    Clock::time_point received;
-    Eigen::Vector2d map_xy;
-    Eigen::Matrix2d covariance;
-  };
+	this->declare_parameter("odom_fw_dev_per_fw", 0.19);
+	this->declare_parameter("odom_fw_dev_per_rot", 0.0001);
+	this->declare_parameter("odom_rot_dev_per_fw", 0.13);
+	this->declare_parameter("odom_rot_dev_per_rot", 0.2);
 
-  struct TrackedFix
-  {
-    Fix fix;
-    Eigen::Vector2d odom_xy;
-    double reliability;
-  };
-
-  struct Injection
-  {
-    GnssEmcl2 & node;
-    Eigen::Vector2d center;
-    Eigen::Matrix2d spread;
-    Eigen::Vector2d antenna_in_scan_base;
-    double base_recovery_share;
-    std::discrete_distribution<int> posterior;
-  };
-
-  void connectScan()
-  {
-    laser_scan_connection_.disconnect();
-    laser_scan_connection_ = laser_scan_filter_->registerCallback(
-      [this](sensor_msgs::msg::LaserScan::ConstSharedPtr scan) {laserReceived(scan);});
-  }
-
-  void clearGnss()
-  {
-    fixes_.clear();
-    previous_.reset();
-    last_received_.reset();
-    last_used_.reset();
-    last_scan_.reset();
-  }
-
-  void receiveGnss(const Pose & msg)
-  {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const auto current = now();
-    const rclcpp::Time stamp(msg.header.stamp, current.get_clock_type());
-    if (!active_ || !first_map_received_ || msg.header.frame_id != global_frame_id_ ||
-      stamp.nanoseconds() <= 0 || stamp > current || (current - stamp).seconds() > max_age_ ||
-      (last_received_ && stamp <= *last_received_))
-    {
-      return;
-    }
-
-    const Eigen::Vector2d position(msg.pose.pose.position.x, msg.pose.pose.position.y);
-    const auto & c = msg.pose.covariance;
-    Eigen::Matrix2d covariance;
-    covariance << c[0], c[1], c[6], c[7];
-    if (!position.allFinite() || !covariance.allFinite() ||
-      !covariance.isApprox(covariance.transpose(), 1e-9))
-    {
-      return;
-    }
-    // Reject malformed covariance before adding the uncertainty floor.
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eigen(covariance, Eigen::EigenvaluesOnly);
-    if (eigen.info() != Eigen::Success || eigen.eigenvalues().minCoeff() < -1e-9) {
-      return;
-    }
-    last_received_ = stamp;
-    covariance.diagonal().array() += sigma_floor_ * sigma_floor_;
-    if (fixes_.size() == 128) {
-      fixes_.pop_front();
-    }
-    fixes_.push_back({stamp, Clock::now(), position, covariance});
-  }
-
-  std::optional<TrackedFix> trackGnss(const rclcpp::Time & scan_stamp)
-  {
-    std::optional<TrackedFix> selected;
-    while (!fixes_.empty() && fixes_.front().stamp <= scan_stamp) {
-      const Fix & fix = fixes_.front();
-      const auto steady_age = std::chrono::duration<double>(Clock::now() - fix.received).count();
-      if ((scan_stamp - fix.stamp).seconds() > max_age_ || steady_age > max_age_) {
-        fixes_.pop_front();
-        continue;
-      }
-
-      Eigen::Vector2d odom_xy;
-      try {
-        const auto tf = tf_buffer_->lookupTransform(odom_frame_id_, antenna_frame_, fix.stamp);
-        odom_xy = {tf.transform.translation.x, tf.transform.translation.y};
-      } catch (const tf2::TransformException &) {
-        break;  // A delayed odometry TF may still arrive before the fix expires.
-      }
-      if (!odom_xy.allFinite()) {
-        fixes_.pop_front();
-        continue;
-      }
-
-      const double reliability = previous_ ? updateReliability(*previous_, fix, odom_xy) :
-        reliability_prior_;
-      previous_ = TrackedFix{fix, odom_xy, reliability};
-      if (!last_used_ || (fix.stamp - *last_used_).seconds() >= min_interval_) {
-        selected = previous_;
-      }
-      fixes_.pop_front();
-    }
-    return selected;
-  }
-
-  double updateReliability(
-    const TrackedFix & previous, const Fix & fix, const Eigen::Vector2d & odom_xy) const
-  {
-    const double dt = (fix.stamp - previous.fix.stamp).seconds();
-    // Two-state continuous-time prediction, with the startup probability as its equilibrium.
-    const double decay = std::exp(-dt / reliability_time_);
-    const double prior = reliability_prior_ + decay * (previous.reliability - reliability_prior_);
-    // Displacement lengths are invariant to the yaw between map and odom.
-    const double residual = (fix.map_xy - previous.fix.map_xy).norm() -
-      (odom_xy - previous.odom_xy).norm();
-    // Half the trace is the variance of the isotropic approximation to the XY covariance.
-    const double nominal_var = 0.5 * fix.covariance.trace() +
-      0.5 * previous.fix.covariance.trace() + odom_sigma_ * odom_sigma_ * dt;
-    const double degraded_var = nominal_var + degraded_sigma_ * degraded_sigma_;
-    const double normalized = residual / std::sqrt(nominal_var);
-    const double log_ratio = 0.5 * (std::log(degraded_var / nominal_var) -
-      normalized * normalized * (1.0 - nominal_var / degraded_var));
-    // Overlapping displacement pairs and rapid fixes provide correlated evidence.
-    const double evidence = std::min(dt / min_interval_, 1.0);
-    const double log_odds = std::log(prior) - std::log1p(-prior) + evidence * log_ratio;
-    const double odds = std::exp(-std::abs(log_odds));
-    return log_odds >= 0.0 ? 1.0 / (1.0 + odds) : odds / (1.0 + odds);
-  }
-
-  void laserReceived(sensor_msgs::msg::LaserScan::ConstSharedPtr laser_scan);
-
-  void publishLegacyCloud(const pf_sample_set_t & set, const builtin_interfaces::msg::Time & stamp)
-  {
-    if (!initial_pose_is_known_ || legacy_cloud_->get_subscription_count() == 0) {
-      return;
-    }
-    geometry_msgs::msg::PoseArray cloud;
-    cloud.header.frame_id = global_frame_id_;
-    cloud.header.stamp = stamp;
-    cloud.poses.resize(set.sample_count);
-    for (int i = 0; i < set.sample_count; ++i) {
-      const auto & sample = set.samples[i].pose;
-      cloud.poses[i].position.x = sample.v[0];
-      cloud.poses[i].position.y = sample.v[1];
-      cloud.poses[i].orientation = nav2_util::geometry_utils::orientationAroundZAxis(sample.v[2]);
-    }
-    legacy_cloud_->publish(cloud);
-  }
-
-  static pf_vector_t drawPose(void * data)
-  {
-    auto & injection = *static_cast<Injection *>(data);
-    auto & node = injection.node;
-    if (std::generate_canonical<double, 53>(node.random_) < injection.base_recovery_share) {
-      return uniformPoseGenerator(node.map_);
-    }
-    std::normal_distribution<double> normal;
-    std::uniform_real_distribution<double> heading(-kPi, kPi);
-    for (int attempt = 0; attempt < 8; ++attempt) {
-      const double yaw = heading(node.random_);
-      const Eigen::Vector2d noise(normal(node.random_), normal(node.random_));
-      const Eigen::Vector2d base = injection.center + injection.spread * noise -
-        rotation(yaw) * injection.antenna_in_scan_base;
-      const double i = MAP_GXWX(node.map_, base.x());
-      const double j = MAP_GYWY(node.map_, base.y());
-      if (MAP_VALID(node.map_, i, j) &&
-        node.map_->cells[MAP_INDEX(node.map_, static_cast<int>(i), static_cast<int>(j))].occ_state == -1)
-      {
-        return pf_vector_t{{base.x(), base.y(), yaw}};
-      }
-    }
-    const auto & set = node.pf_->sets[node.pf_->current_set];
-    return set.samples[injection.posterior(node.random_)].pose;
-  }
-
-  void resampleWithGnss(const std::optional<TrackedFix> & fix)
-  {
-    if (!fix || !applyGnss(*fix)) {
-      pf_update_resample(pf_, map_);
-      return;
-    }
-    last_used_ = fix->fix.stamp;
-  }
-
-  bool applyGnss(const TrackedFix & tracked)
-  {
-    // Express the antenna position at the fix time in the base frame at the scan time.
-    const auto & scan = pf_odom_pose_.v;
-    const Eigen::Vector2d antenna_in_scan_base = rotation(-scan[2]) *
-      (tracked.odom_xy - Eigen::Vector2d(scan[0], scan[1]));
-    Eigen::LLT<Eigen::Matrix2d> covariance(tracked.fix.covariance);
-    if (covariance.info() != Eigen::Success || !antenna_in_scan_base.allFinite()) {
-      return false;
-    }
-    const Eigen::Matrix2d spread = covariance.matrixL();
-    const double density_scale = tracked.reliability / (2.0 * kPi * spread.determinant());
-    auto & set = pf_->sets[pf_->current_set];
-    std::vector<double> weights;
-    weights.reserve(set.sample_count);
-    double sum = 0.0;
-    double overlap = 0.0;
-    for (int i = 0; i < set.sample_count; ++i) {
-      const auto & sample = set.samples[i];
-      const auto & pose = sample.pose.v;
-      const Eigen::Vector2d residual = Eigen::Vector2d(pose[0], pose[1]) +
-        rotation(pose[2]) * antenna_in_scan_base - tracked.fix.map_xy;
-      const double distance = covariance.matrixL().solve(residual).squaredNorm();
-      const double agreement = std::exp(-0.5 * distance);
-      overlap += sample.weight * agreement;
-      weights.push_back(lidar_scale_ * sample.weight + density_scale * agreement);
-      sum += weights.back();
-    }
-    if (!std::isfinite(sum) || sum <= 0.0) {
-      return false;
-    }
-    for (int i = 0; i < set.sample_count; ++i) {
-      set.samples[i].weight = weights[i] / sum;
-    }
-
-    // Use Nav2's KLD sampler. Keep its native uniform recovery probability and
-    // use GNSS only for a fraction of the remaining draws.
-    const double reference_area = sigma_floor_ * sigma_floor_;
-    const double information = reference_area / (reference_area + spread.determinant());
-    const double gnss_probability = max_injection_ * tracked.reliability * information *
-      std::clamp(1.0 - overlap, 0.0, 1.0);
-    RCLCPP_DEBUG(
-      get_logger(), "Applied GNSS fix, reliability %.6g, density scale %.6g, injection %.6g",
-      tracked.reliability, density_scale, gnss_probability);
-    if (gnss_probability == 0.0) {
-      pf_update_resample(pf_, map_);
-      return true;
-    }
-    const double slow = pf_->w_slow;
-    const double fast = pf_->w_fast;
-    const double native_probability = slow > 0.0 ? std::clamp(1.0 - fast / slow, 0.0, 1.0) : 0.0;
-    const double total_probability = native_probability + (1.0 - native_probability) *
-      gnss_probability;
-    Injection injection{*this, tracked.fix.map_xy, spread, antenna_in_scan_base,
-      native_probability / total_probability, std::discrete_distribution<int>(
-        weights.begin(), weights.end())};
-    const auto original_draw = pf_->random_pose_fn;
-    pf_->random_pose_fn = &GnssEmcl2::drawPose;
-    pf_->w_slow = 1.0;
-    pf_->w_fast = 1.0 - total_probability;
-    pf_update_resample(pf_, &injection);
-    pf_->random_pose_fn = original_draw;
-    if (native_probability == 0.0) {
-      pf_->w_slow = slow;
-      pf_->w_fast = fast;
-    }
-    return true;
-  }
-
-  bool enabled_;
-  std::string antenna_frame_;
-  double max_age_, min_interval_, reliability_prior_, reliability_time_;
-  double odom_sigma_, degraded_sigma_, sigma_floor_, lidar_scale_, max_injection_;
-  std::deque<Fix> fixes_;
-  std::optional<TrackedFix> previous_;
-  std::optional<rclcpp::Time> last_received_, last_used_, last_scan_;
-  rclcpp::Subscription<Pose>::SharedPtr gnss_sub_;
-  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseArray>::SharedPtr legacy_cloud_;
-  std::mt19937 random_{std::random_device{}()};
-};
-
-// Scan processing follows Nav2 Humble's AmclNode::laserReceived.
-void GnssEmcl2::laserReceived(sensor_msgs::msg::LaserScan::ConstSharedPtr laser_scan)
-{
-  std::lock_guard<std::recursive_mutex> cfl(mutex_);
-
-  // Since the sensor data is continually being published by the simulator or robot,
-  // we don't want our callbacks to fire until we're in the active state
-  if (!active_) {return;}
-  if (!first_map_received_) {
-    if (checkElapsedTime(2s, last_time_printed_msg_)) {
-      RCLCPP_WARN(get_logger(), "Waiting for map....");
-      last_time_printed_msg_ = now();
-    }
-    return;
-  }
-
-  std::string laser_scan_frame_id = nav2_util::strip_leading_slash(laser_scan->header.frame_id);
-  last_laser_received_ts_ = now();
-  int laser_index = -1;
-  geometry_msgs::msg::PoseStamped laser_pose;
-
-  // Do we have the base->base_laser Tx yet?
-  if (frame_to_laser_.find(laser_scan_frame_id) == frame_to_laser_.end()) {
-    if (!addNewScanner(laser_index, laser_scan, laser_scan_frame_id, laser_pose)) {
-      return;  // could not find transform
-    }
-  } else {
-    // we have the laser pose, retrieve laser index
-    laser_index = frame_to_laser_.at(laser_scan_frame_id);
-  }
-
-  // Where was the robot when this scan was taken?
-  pf_vector_t pose;
-  if (!getOdomPose(
-      latest_odom_pose_, pose.v[0], pose.v[1], pose.v[2],
-      laser_scan->header.stamp, base_frame_id_))
-  {
-    RCLCPP_ERROR(get_logger(), "Couldn't determine robot's pose associated with laser scan");
-    return;
-  }
-
-  const rclcpp::Time stamp(laser_scan->header.stamp, get_clock()->get_clock_type());
-  if (last_scan_ && stamp <= *last_scan_) {
-    return;
-  }
-  last_scan_ = stamp;
-  const auto fix = initial_pose_is_known_ ? trackGnss(stamp) : std::nullopt;
-  if (fix) {
-    force_update_ = true;
-  }
-
-  pf_vector_t delta = pf_vector_zero();
-  bool force_publication = false;
-  if (!pf_init_) {
-    // Pose at last filter update
-    pf_odom_pose_ = pose;
-    pf_init_ = true;
-
-    for (unsigned int i = 0; i < lasers_update_.size(); i++) {
-      lasers_update_[i] = true;
-    }
-
-    force_publication = true;
-    resample_count_ = 0;
-  } else {
-    // Set the laser update flags
-    if (shouldUpdateFilter(pose, delta)) {
-      for (unsigned int i = 0; i < lasers_update_.size(); i++) {
-        lasers_update_[i] = true;
-      }
-    }
-    if (lasers_update_[laser_index]) {
-      motion_model_->odometryUpdate(pf_, pose, delta);
-    }
-    force_update_ = false;
-  }
-
-  bool resampled = false;
-
-  // If the robot has moved, update the filter
-  if (lasers_update_[laser_index]) {
-    if (!updateFilter(laser_index, laser_scan, pose)) {
-      return;
-    }
-
-    // Resample the particles
-    if (++resample_count_ % resample_interval_ == 0 || fix) {
-      resampleWithGnss(fix);
-      resampled = true;
-    }
-
-    pf_sample_set_t * set = pf_->sets + pf_->current_set;
-    RCLCPP_DEBUG(get_logger(), "Num samples: %d\n", set->sample_count);
-
-    if (!force_update_) {
-      publishParticleCloud(set);
-      publishLegacyCloud(*set, laser_scan->header.stamp);
-    }
-  }
-  if (resampled || force_publication || !first_pose_sent_) {
-    amcl_hyp_t max_weight_hyps;
-    std::vector<amcl_hyp_t> hyps;
-    int max_weight_hyp = -1;
-    if (getMaxWeightHyp(hyps, max_weight_hyps, max_weight_hyp)) {
-      publishAmclPose(laser_scan, hyps, max_weight_hyp);
-      calculateMaptoOdomTransform(laser_scan, hyps, max_weight_hyp);
-
-      if (tf_broadcast_ == true) {
-        // We want to send a transform that is good up until a
-        // tolerance time so that odom can be used
-        auto stamp = tf2_ros::fromMsg(laser_scan->header.stamp);
-        tf2::TimePoint transform_expiration = stamp + transform_tolerance_;
-        sendMapToOdomTransform(transform_expiration);
-        sent_first_transform_ = true;
-      }
-    } else {
-      RCLCPP_ERROR(get_logger(), "No pose!");
-    }
-  } else if (latest_tf_valid_) {
-    if (tf_broadcast_ == true) {
-      // Nothing changed, so we'll just republish the last transform, to keep
-      // everybody happy.
-      tf2::TimePoint transform_expiration = tf2_ros::fromMsg(laser_scan->header.stamp) +
-        transform_tolerance_;
-      sendMapToOdomTransform(transform_expiration);
-    }
-  }
+	this->declare_parameter("laser_likelihood_max_dist", 0.2);
 }
-}  // namespace
+
+void EMcl2Node::initCommunication(void)
+{
+	tf_broadcast_ = declare_parameter("tf_broadcast", true);
+	scan_max_age_ = declare_parameter("scan_max_age", 0.3);
+	if (!std::isfinite(scan_max_age_) || scan_max_age_ <= 0.0) {
+		throw std::invalid_argument("scan_max_age must be finite and positive");
+	}
+	particlecloud_pub_ = create_publisher<geometry_msgs::msg::PoseArray>("particlecloud", 2);
+	weighted_cloud_pub_ = create_publisher<nav2_msgs::msg::ParticleCloud>(
+	  "particle_cloud", rclcpp::SensorDataQoS());
+	pose_pub_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("mcl_pose", 2);
+	alpha_pub_ = create_publisher<std_msgs::msg::Float32>("alpha", 2);
+
+	laser_scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
+	  "scan", rclcpp::SensorDataQoS().keep_last(2),
+	  std::bind(&EMcl2Node::cbScan, this, std::placeholders::_1));
+	initial_pose_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+	  "initialpose", 2,
+	  std::bind(&EMcl2Node::initialPoseReceived, this, std::placeholders::_1));
+	map_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
+	  "map", rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable(),
+	  std::bind(&EMcl2Node::receiveMap, this, std::placeholders::_1));
+
+	global_loc_srv_ = create_service<std_srvs::srv::Empty>(
+	  "global_localization",
+	  std::bind(&EMcl2Node::cbSimpleReset, this, std::placeholders::_1, std::placeholders::_2));
+
+	this->get_parameter("global_frame_id", global_frame_id_);
+	this->get_parameter("footprint_frame_id", footprint_frame_id_);
+	this->get_parameter("odom_frame_id", odom_frame_id_);
+	this->get_parameter("base_frame_id", base_frame_id_);
+
+	this->get_parameter("odom_freq", odom_freq_);
+
+	this->get_parameter("transform_tolerance", transform_tolerance_);
+}
+
+void EMcl2Node::initTF(void)
+{
+	tfb_.reset();
+	tfl_.reset();
+	tf_.reset();
+
+	tf_ = std::make_shared<tf2_ros::Buffer>(get_clock());
+	auto timer_interface = std::make_shared<tf2_ros::CreateTimerROS>(
+	  get_node_base_interface(), get_node_timers_interface(),
+	  create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false));
+	tf_->setCreateTimerInterface(timer_interface);
+	tfl_ = std::make_shared<tf2_ros::TransformListener>(*tf_);
+	tfb_ = std::make_shared<tf2_ros::TransformBroadcaster>(shared_from_this());
+	latest_tf_ = tf2::Transform::getIdentity();
+}
+
+void EMcl2Node::initPF(void)
+{
+	std::shared_ptr<LikelihoodFieldMap> map = std::move(initMap());
+	std::shared_ptr<OdomModel> om = std::move(initOdometry());
+
+	Scan scan;
+	this->get_parameter("laser_min_range", scan.range_min_);
+	this->get_parameter("laser_max_range", scan.range_max_);
+	this->get_parameter("scan_increment", scan.scan_increment_);
+
+	Pose init_pose;
+	this->get_parameter("initial_pose_x", init_pose.x_);
+	this->get_parameter("initial_pose_y", init_pose.y_);
+	this->get_parameter("initial_pose_a", init_pose.t_);
+
+	int num_particles;
+	double alpha_th;
+	double ex_rad_pos, ex_rad_ori;
+	this->get_parameter("num_particles", num_particles);
+	this->get_parameter("alpha_threshold", alpha_th);
+	this->get_parameter("expansion_radius_position", ex_rad_pos);
+	this->get_parameter("expansion_radius_orientation", ex_rad_ori);
+
+	double extraction_rate, range_threshold;
+	bool sensor_reset = false;
+	this->get_parameter("extraction_rate", extraction_rate);
+	this->get_parameter("range_threshold", range_threshold);
+	this->get_parameter("sensor_reset", sensor_reset);
+
+	pf_.reset(new ExpResetMcl2(
+	  init_pose, num_particles, scan, om, map, alpha_th, ex_rad_pos, ex_rad_ori,
+	  extraction_rate, range_threshold, sensor_reset));
+
+	init_pf_ = true;
+}
+
+std::shared_ptr<OdomModel> EMcl2Node::initOdometry(void)
+{
+	double ff, fr, rf, rr;
+	this->get_parameter("odom_fw_dev_per_fw", ff);
+	this->get_parameter("odom_fw_dev_per_rot", fr);
+	this->get_parameter("odom_rot_dev_per_fw", rf);
+	this->get_parameter("odom_rot_dev_per_rot", rr);
+	return std::shared_ptr<OdomModel>(new OdomModel(ff, fr, rf, rr));
+}
+
+std::shared_ptr<LikelihoodFieldMap> EMcl2Node::initMap(void)
+{
+	double likelihood_range;
+	this->get_parameter("laser_likelihood_max_dist", likelihood_range);
+
+	return std::shared_ptr<LikelihoodFieldMap>(new LikelihoodFieldMap(map_, likelihood_range));
+}
+
+void EMcl2Node::receiveMap(const nav_msgs::msg::OccupancyGrid::ConstSharedPtr msg)
+{
+	if (active_reset_) finishReset(Reset::FAILED, "map replaced");
+	health_.invalidate();
+	clearGnssFusion();
+	last_sensor_update_scan_ns_ = 0;
+	map_ = *msg;
+	map_receive_ = true;
+	RCLCPP_INFO(get_logger(), "Received map.");
+	initPF();
+	initTF();
+}
+
+void EMcl2Node::cbScan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
+{
+	const rclcpp::Time stamp(msg->header.stamp, get_clock()->get_clock_type());
+	const double age = (now() - stamp).seconds();
+	const bool has_return = std::any_of(msg->ranges.begin(), msg->ranges.end(),
+	  [&msg](float r) {
+		return std::isfinite(r) && r >= msg->range_min && r <= msg->range_max;
+	  });
+	if (stamp.nanoseconds() <= 0 || age < -0.1 || age > scan_max_age_ ||
+	    (scan_receive_ && stamp.nanoseconds() <= scan_time_stamp_.nanoseconds()) ||
+	    msg->header.frame_id.empty() || !has_return) {
+		RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+		  "Ignoring stale/future/out-of-order/invalid scan (age %.3f s)", age);
+		return;
+	}
+	if (init_pf_) {
+		scan_receive_ = true;
+		scan_time_stamp_ = msg->header.stamp;
+		scan_frame_id_ = msg->header.frame_id;
+		pf_->setScan(msg);
+	}
+}
+
+void EMcl2Node::initialPoseReceived(
+  const geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg)
+{
+	RCLCPP_INFO(get_logger(), "Run receiveInitialPose");
+	if (!initialpose_receive_) {
+		if (scan_receive_ && map_receive_) {
+			init_x_ = msg->pose.pose.position.x;
+			init_y_ = msg->pose.pose.position.y;
+			init_t_ = tf2::getYaw(msg->pose.pose.orientation);
+			if (active_reset_) finishReset(Reset::FAILED, "external initial pose");
+			health_.invalidate();
+			clearGnssFusion();
+			pf_->initialize(init_x_, init_y_, init_t_);
+			initialpose_receive_ = true;
+		} else {
+			if (!scan_receive_) {
+				RCLCPP_WARN(
+				  get_logger(),
+				  "Not yet received scan. Therefore, MCL cannot be initiated.");
+			}
+			if (!map_receive_) {
+				RCLCPP_WARN(
+				  get_logger(),
+				  "Not yet received map. Therefore, MCL cannot be initiated.");
+			}
+		}
+	} else {
+		init_request_ = true;
+		init_x_ = msg->pose.pose.position.x;
+		init_y_ = msg->pose.pose.position.y;
+		init_t_ = tf2::getYaw(msg->pose.pose.orientation);
+	}
+}
+
+void EMcl2Node::loop(void)
+{
+	// Do not continue using a cached scan after sensor interruption.
+	const double scan_age = now().seconds() - scan_time_stamp_.seconds();
+	if (!scan_receive_ || scan_age < -0.1 || scan_age > scan_max_age_) {
+		return;
+	}
+	if (init_request_) {
+		if (active_reset_) finishReset(Reset::FAILED, "external initial pose");
+		health_.invalidate();
+		clearGnssFusion();
+		pf_->initialize(init_x_, init_y_, init_t_);
+		last_sensor_update_scan_ns_ = 0;
+		init_request_ = false;
+	} else if (simple_reset_request_) {
+		if (active_reset_) finishReset(Reset::FAILED, "external global localization");
+		health_.invalidate();
+		clearGnssFusion();
+		pf_->simpleReset();
+		last_sensor_update_scan_ns_ = 0;
+		simple_reset_request_ = false;
+	}
+
+	if (init_pf_) {
+		double x, y, t;
+		if (!getOdomPose(x, y, t)) {
+			RCLCPP_INFO(get_logger(), "can't get odometry info");
+			return;
+		}
+		pf_->motionUpdate(x, y, t);
+
+		double lx, ly, lt;
+		bool inv;
+		if (!getLidarPose(lx, ly, lt, inv)) {
+			RCLCPP_INFO(get_logger(), "can't get lidar pose info");
+			return;
+		}
+
+		if (scan_time_stamp_.nanoseconds() != last_sensor_update_scan_ns_) {
+			bool replaced = false;
+			if (active_reset_ && !reset_msg_.particles_replaced) {
+				replaced = applyGnssReset();
+			}
+			const auto observation = use_gnss_fusion_ && !active_reset_ ?
+				takeGnssObservation(x, y, t) : std::nullopt;
+			std::optional<GnssUpdate> gnss_update;
+			if (pf_->sensorUpdate(
+				lx, ly, lt, inv, observation ? &*observation : nullptr, gnss_params_, gnss_update))
+			{
+				if (gnss_update) {
+					injectGnssParticles(pf_->particles_, *observation,
+						gnss_update->injection_probability, map_, random_);
+					RCLCPP_DEBUG(get_logger(),
+						"Applied GNSS fix, reliability %.6g, density scale %.6g, injection %.6g",
+						observation->reliability, gnss_update->density_scale,
+						gnss_update->injection_probability);
+				}
+				if (!replaced) {
+					observeHealth();
+				}
+			} else {
+				health_.invalidate();
+				setHealth(Health::UNAVAILABLE, "scan has no usable beams");
+			}
+			last_sensor_update_scan_ns_ = scan_time_stamp_.nanoseconds();
+		}
+
+		double x_var, y_var, t_var, xy_cov, yt_cov, tx_cov;
+		pf_->meanPose(x, y, t, x_var, y_var, t_var, xy_cov, yt_cov, tx_cov);
+
+		if (tf_broadcast_) {
+			publishOdomFrame(x, y, t);
+		}
+		publishPose(x, y, t, x_var, y_var, t_var, xy_cov, yt_cov, tx_cov);
+		publishParticles();
+
+		std_msgs::msg::Float32 alpha_msg;
+		alpha_msg.data = static_cast<float>(pf_->alpha_);
+		alpha_pub_->publish(alpha_msg);
+	} else {
+		if (!scan_receive_) {
+			RCLCPP_WARN(
+			  get_logger(),
+			  "Not yet received scan. Therefore, MCL cannot be initiated.");
+		}
+		if (!map_receive_) {
+			RCLCPP_WARN(
+			  get_logger(),
+			  "Not yet received map. Therefore, MCL cannot be initiated.");
+		}
+	}
+}
+
+void EMcl2Node::publishPose(
+  double x, double y, double t, double x_dev, double y_dev, double t_dev, double xy_cov,
+  double yt_cov, double tx_cov)
+{
+	geometry_msgs::msg::PoseWithCovarianceStamped p;
+	p.header.frame_id = global_frame_id_;
+	p.header.stamp = ros_clock_.now();
+	p.pose.pose.position.x = x;
+	p.pose.pose.position.y = y;
+	p.pose.covariance[6 * 0 + 0] = x_dev;
+	p.pose.covariance[6 * 1 + 1] = y_dev;
+	p.pose.covariance[6 * 2 + 2] = t_dev;
+	p.pose.covariance[6 * 0 + 1] = xy_cov;
+	p.pose.covariance[6 * 1 + 0] = xy_cov;
+	p.pose.covariance[6 * 0 + 2] = tx_cov;
+	p.pose.covariance[6 * 2 + 0] = tx_cov;
+	p.pose.covariance[6 * 1 + 2] = yt_cov;
+	p.pose.covariance[6 * 2 + 1] = yt_cov;
+
+	tf2::Quaternion q;
+	q.setRPY(0, 0, t);
+	tf2::convert(q, p.pose.pose.orientation);
+
+	pose_pub_->publish(p);
+}
+
+void EMcl2Node::publishOdomFrame(double x, double y, double t)
+{
+	geometry_msgs::msg::PoseStamped odom_to_map;
+	try {
+		tf2::Quaternion q;
+		q.setRPY(0, 0, t);
+		tf2::Transform tmp_tf(q, tf2::Vector3(x, y, 0.0));
+
+		geometry_msgs::msg::PoseStamped tmp_tf_stamped;
+		tmp_tf_stamped.header.frame_id = footprint_frame_id_;
+		tmp_tf_stamped.header.stamp = scan_time_stamp_;
+		tf2::toMsg(tmp_tf.inverse(), tmp_tf_stamped.pose);
+
+		tf_->transform(tmp_tf_stamped, odom_to_map, odom_frame_id_);
+	} catch (tf2::TransformException & e) {
+		RCLCPP_DEBUG(get_logger(), "Failed to subtract base to odom transform");
+		return;
+	}
+	tf2::convert(odom_to_map.pose, latest_tf_);
+	auto stamp = tf2_ros::fromMsg(scan_time_stamp_);
+	tf2::TimePoint transform_expiration = stamp + tf2::durationFromSec(transform_tolerance_);
+
+	geometry_msgs::msg::TransformStamped tmp_tf_stamped;
+	tmp_tf_stamped.header.frame_id = global_frame_id_;
+	tmp_tf_stamped.header.stamp = tf2_ros::toMsg(transform_expiration);
+	tmp_tf_stamped.child_frame_id = odom_frame_id_;
+	tf2::convert(latest_tf_.inverse(), tmp_tf_stamped.transform);
+
+	tfb_->sendTransform(tmp_tf_stamped);
+}
+
+void EMcl2Node::publishParticles(void)
+{
+	geometry_msgs::msg::PoseArray cloud_msg;
+	cloud_msg.header.stamp = ros_clock_.now();
+	cloud_msg.header.frame_id = global_frame_id_;
+	cloud_msg.poses.resize(pf_->particles_.size());
+
+	for (size_t i = 0; i < pf_->particles_.size(); i++) {
+		cloud_msg.poses[i].position.x = pf_->particles_[i].p_.x_;
+		cloud_msg.poses[i].position.y = pf_->particles_[i].p_.y_;
+		cloud_msg.poses[i].position.z = 0;
+
+		tf2::Quaternion q;
+		q.setRPY(0, 0, pf_->particles_[i].p_.t_);
+		tf2::convert(q, cloud_msg.poses[i].orientation);
+	}
+	particlecloud_pub_->publish(cloud_msg);
+	if (weighted_cloud_pub_->get_subscription_count() > 0) {
+		nav2_msgs::msg::ParticleCloud weighted;
+		weighted.header = cloud_msg.header;
+		weighted.particles.resize(cloud_msg.poses.size());
+		double sum = 0.0;
+		for (const auto & particle : pf_->particles_) {
+			sum += particle.w_;
+		}
+		for (size_t i = 0; i < weighted.particles.size(); ++i) {
+			weighted.particles[i].pose = cloud_msg.poses[i];
+			weighted.particles[i].weight = sum > 0.0 ?
+				pf_->particles_[i].w_ / sum : 1.0 / weighted.particles.size();
+		}
+		weighted_cloud_pub_->publish(weighted);
+	}
+}
+
+bool EMcl2Node::getOdomPose(double & x, double & y, double & yaw)
+{
+	geometry_msgs::msg::PoseStamped ident;
+	ident.header.frame_id = footprint_frame_id_;
+	ident.header.stamp = rclcpp::Time(0);
+	tf2::toMsg(tf2::Transform::getIdentity(), ident.pose);
+
+	geometry_msgs::msg::PoseStamped odom_pose;
+	try {
+		this->tf_->transform(ident, odom_pose, odom_frame_id_);
+	} catch (tf2::TransformException & e) {
+		RCLCPP_WARN(
+		  get_logger(), "Failed to compute odom pose, skipping scan (%s)", e.what());
+		return false;
+	}
+	x = odom_pose.pose.position.x;
+	y = odom_pose.pose.position.y;
+	yaw = tf2::getYaw(odom_pose.pose.orientation);
+
+	return true;
+}
+
+bool EMcl2Node::getLidarPose(double & x, double & y, double & yaw, bool & inv)
+{
+	geometry_msgs::msg::PoseStamped ident;
+	ident.header.frame_id = scan_frame_id_;
+	ident.header.stamp = ros_clock_.now();
+	tf2::toMsg(tf2::Transform::getIdentity(), ident.pose);
+
+	geometry_msgs::msg::PoseStamped lidar_pose;
+	try {
+		this->tf_->transform(ident, lidar_pose, base_frame_id_);
+	} catch (tf2::TransformException & e) {
+		RCLCPP_WARN(
+		  get_logger(), "Failed to compute lidar pose, skipping scan (%s)", e.what());
+		return false;
+	}
+
+	x = lidar_pose.pose.position.x;
+	y = lidar_pose.pose.position.y;
+
+	double roll, pitch;
+	tf2::getEulerYPR(lidar_pose.pose.orientation, yaw, pitch, roll);
+	inv = (fabs(pitch) > M_PI / 2 || fabs(roll) > M_PI / 2) ? true : false;
+
+	return true;
+}
+
+int EMcl2Node::getOdomFreq(void) { return odom_freq_; }
+
+bool EMcl2Node::cbSimpleReset(
+  const std_srvs::srv::Empty::Request::ConstSharedPtr, std_srvs::srv::Empty::Response::SharedPtr)
+{
+	return simple_reset_request_ = true;
+}
+
+}  // namespace gnss_emcl2
 
 int main(int argc, char ** argv)
 {
-  rclcpp::init(argc, argv);
-  auto node = std::make_shared<GnssEmcl2>();
-  rclcpp::spin(node->get_node_base_interface());
-  rclcpp::shutdown();
-  return 0;
+	rclcpp::init(argc, argv);
+	auto node = std::make_shared<gnss_emcl2::EMcl2Node>();
+	rclcpp::Rate loop_rate(node->getOdomFreq());
+	while (rclcpp::ok()) {
+		node->loop();
+		rclcpp::spin_some(node);
+		loop_rate.sleep();
+	}
+	rclcpp::shutdown();
+	return 0;
 }
