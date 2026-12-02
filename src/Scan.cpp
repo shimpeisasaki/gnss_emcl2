@@ -44,13 +44,14 @@ int Scan::countValidBeams(double * rate)
 	return ans;
 }
 
-bool Scan::valid(double range)
+bool Scan::valid(double range) const
 {
-	if (std::isnan(range) || std::isinf(range)) {
-		return false;
-	}
+	return valid(range, range_min_, range_max_);
+}
 
-	return range_min_ <= range && range <= range_max_;
+bool Scan::valid(double range, double minimum, double maximum)
+{
+	return std::isfinite(range) && minimum <= range && range <= maximum;
 }
 
 }  // namespace gnss_emcl2

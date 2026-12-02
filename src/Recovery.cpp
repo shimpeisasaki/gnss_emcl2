@@ -216,6 +216,7 @@ void EMcl2Node::requestReset(
   reset_msg_.reason = "waiting for next valid scan";
   reset_timeout_ = timeout;
   reset_started_ = Steady::now();
+  reset_scan_after_ns_ = scan_time_stamp_.nanoseconds();
   active_reset_ = true;
   clearGnssFusion();
   health_.invalidate();

@@ -5,6 +5,7 @@
 
 #include "gnss_emcl2/Mcl.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace gnss_emcl2
@@ -44,14 +45,11 @@ bool Particle::wallConflict(LikelihoodFieldMap * map, Scan & scan, double thresh
 	uint16_t lidar_yaw = Pose::get16bitRepresentation(scan.lidar_pose_yaw_);
 
 	std::vector<int> order;
-	if (rand() % 2) {
-		for (size_t i = 0; i < scan.ranges_.size(); i += scan.scan_increment_) {
-			order.push_back(i);
-		}
-	} else {
-		for (int i = scan.ranges_.size() - 1; i >= 0; i -= scan.scan_increment_) {
-			order.push_back(i);
-		}
+	for (size_t i = 0; i < scan.ranges_.size(); i += scan.scan_increment_) {
+		order.push_back(i);
+	}
+	if (rand() % 2 == 0) {
+		std::reverse(order.begin(), order.end());
 	}
 
 	int hit_counter = 0;

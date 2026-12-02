@@ -70,6 +70,7 @@ class EMcl2Node : public rclcpp::Node
 	std::map<std::string, Request::Response> accepted_requests_;
 	std::deque<std::string> request_order_;
 	double reset_timeout_ = 0;
+	std::int64_t reset_scan_after_ns_ = 0;
 	uint64_t attempt_counter_ = 0;
 	bool gnssFresh();
 	void initRecovery();
@@ -127,8 +128,6 @@ class EMcl2Node : public rclcpp::Node
 	std::shared_ptr<tf2_ros::Buffer> tf_;
 
 	tf2::Transform latest_tf_;
-
-	rclcpp::Clock ros_clock_;
 
 	int odom_freq_;
 	bool init_pf_;

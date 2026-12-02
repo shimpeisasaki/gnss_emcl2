@@ -6,6 +6,7 @@
 
 #include <stdlib.h>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -14,7 +15,8 @@ namespace gnss_emcl2
 Mcl::Mcl(
   const Pose & p, int num, const Scan & scan, const std::shared_ptr<OdomModel> & odom_model,
   const std::shared_ptr<LikelihoodFieldMap> & map)
-: last_odom_(NULL), prev_odom_(NULL)
+: last_odom_(NULL), prev_odom_(NULL),
+  laser_min_range_(scan.range_min_), laser_max_range_(scan.range_max_)
 {
 	odom_model_ = move(odom_model);
 	map_ = move(map);
@@ -215,22 +217,27 @@ double Mcl::normalizeAngle(double t)
 	return t;
 }
 
-void Mcl::setScan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
+bool Mcl::setScan(const sensor_msgs::msg::LaserScan & msg)
 {
-	if (msg->ranges.size() != scan_.ranges_.size()) {
-		scan_.ranges_.resize(msg->ranges.size());
+	const double minimum = std::max<double>(msg.range_min, laser_min_range_);
+	const double maximum = std::min<double>(msg.range_max, laser_max_range_);
+	size_t i = 0;
+	for (; i < msg.ranges.size(); i += scan_.scan_increment_) {
+		if (Scan::valid(msg.ranges[i], minimum, maximum)) {
+			break;
+		}
 	}
-
-	scan_.seq_ = msg->header.stamp.sec;
-	for (size_t i = 0; i < msg->ranges.size(); i++) {
-		scan_.ranges_[i] = msg->ranges[i];
+	if (i >= msg.ranges.size()) {
+		return false;
 	}
-
-	scan_.angle_min_ = msg->angle_min;
-	scan_.angle_max_ = msg->angle_max;
-	scan_.angle_increment_ = msg->angle_increment;
-	scan_.range_min_ = msg->range_min;
-	scan_.range_max_ = msg->range_max;
+	scan_.seq_ = msg.header.stamp.sec;
+	scan_.ranges_.assign(msg.ranges.begin(), msg.ranges.end());
+	scan_.angle_min_ = msg.angle_min;
+	scan_.angle_max_ = msg.angle_max;
+	scan_.angle_increment_ = msg.angle_increment;
+	scan_.range_min_ = minimum;
+	scan_.range_max_ = maximum;
+	return true;
 }
 
 double Mcl::normalizeBelief(void)

@@ -34,6 +34,7 @@
   <test_depend>ament_index_python</test_depend>
   <test_depend>gnss2map</test_depend>
   <test_depend>rclpy</test_depend>
+  <test_depend>rosgraph_msgs</test_depend>
   <test_depend>ublox_nav_sat_fix_hp_node</test_depend>
   <test_depend>ublox_ubx_msgs</test_depend>
 

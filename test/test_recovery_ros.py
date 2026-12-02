@@ -15,8 +15,11 @@ from emcl2_msgs.msg import LocalizationStatus, GnssResetStatus
 from emcl2_msgs.srv import RequestGnssReset
 from geometry_msgs.msg import PoseArray, PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid
+from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import LaserScan
+from rclpy.duration import Duration as RosDuration
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
 from tf2_msgs.msg import TFMessage
 
 
@@ -33,14 +36,21 @@ def peer(tmp_path, request):
     executable = Path(get_package_prefix('gnss_emcl2')) / 'lib/gnss_emcl2/gnss_emcl2'
     mode = getattr(request, 'param', '')
     pipeline = mode == 'ubx'
+    fusion = mode in ('fusion', 'injection', 'tf_gap')
     log = (tmp_path / 'node.log').open('w')
     process = subprocess.Popen([str(executable), '--ros-args', '-r', '__ns:=' + ns,
         '-r', '/tf_static:=' + ns + '/tf_static', '-r', '/tf:=' + ns + '/tf',
+        '-r', '/clock:=' + ns + '/clock',
         '-p', 'use_gnss_reset:=' + ('false' if mode == 'disabled' else 'true'), '-p', 'gnss_antenna_frame:=antenna',
         '-p', 'base_frame_id:=base_link', '-p', 'footprint_frame_id:=base_link',
-        '--log-level', 'debug' if mode in ('fusion', 'injection') else 'info',
-        '-p', 'use_gnss_fusion:=' + ('true' if mode in ('fusion', 'injection') else 'false'),
+        '--log-level', 'debug' if fusion else 'info',
+        '-p', 'use_gnss_fusion:=' + ('true' if fusion else 'false'),
+        '-p', 'use_sim_time:=' + ('true' if mode == 'clock' else 'false'),
         '-p', 'gnss_max_injection_probability:=' + ('1.0' if mode == 'injection' else '0.01'),
+        '-p', 'gnss_max_age:=' + ('3.0' if mode == 'tf_gap' else '1.0'),
+        '-p', 'scan_increment:=' + ('2' if mode == 'stride' else '1'),
+        '-p', 'laser_min_range:=' + ('0.5' if mode == 'range' else '0.0'),
+        '-p', 'laser_max_range:=' + ('2.0' if mode == 'range' else '40.0'),
         '-p', 'num_particles:=100', '-p', 'scan_max_age:=0.4',
         '-p', 'lost_hold_sec:=0.15', '-p', 'recovered_hold_sec:=0.4'],
         stdout=log, stderr=subprocess.STDOUT)
@@ -63,22 +73,32 @@ def peer(tmp_path, request):
             return (tmp_path / 'node.log').read_text().count('Applied GNSS fix,')
 
         scans = True
-        gnss = True
+        gnss = mode not in ('tf_gap', 'clock')
         scan_range = 1.0
+        scan_ranges = None
         frozen_scan_stamp = None
         def __init__(self):
             self.health, self.results, self.clouds = [], [], []
+            self.poses = []
             latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.map_pub = node.create_publisher(OccupancyGrid, 'map', latched)
             self.tf_pub = node.create_publisher(TFMessage, 'tf_static', latched)
+            if mode in ('tf_gap', 'clock'):
+                self.dynamic_tf_pub = node.create_publisher(TFMessage, 'tf', 10)
+            if mode == 'clock':
+                self.clock_start = time.monotonic()
+                self.clock_pub = node.create_publisher(Clock, 'clock', 10)
             self.scan_pub = node.create_publisher(LaserScan, 'scan', 10)
             self.gnss_pub = node.create_publisher(PoseWithCovarianceStamped, 'gnss/map_pose', qos_profile_sensor_data)
             self.subs = [
                 node.create_subscription(LocalizationStatus, 'localization/status', self.health.append, latched),
                 node.create_subscription(GnssResetStatus, 'localization/gnss_reset_status', self.results.append, latched)]
-            if mode == 'injection':
+            if mode in ('injection', 'clock'):
                 self.subs.append(node.create_subscription(
                     PoseArray, 'particlecloud', self.clouds.append, 2))
+            if mode in ('covariance', 'clock'):
+                self.subs.append(node.create_subscription(
+                    PoseWithCovarianceStamped, 'mcl_pose', self.poses.append, 2))
             if pipeline:
                 from ublox_ubx_msgs.msg import UBXNavHPPosLLH, UBXNavCov, UBXNavStatus, GnssStatus
                 self.types = (UBXNavHPPosLLH, UBXNavCov, UBXNavStatus)
@@ -88,11 +108,37 @@ def peer(tmp_path, request):
                 self.subs.append(node.create_subscription(GnssStatus, 'gnss/status', self.reports.append, latched))
                 self.epoch = 1000
             self.client = node.create_client(RequestGnssReset, 'localization/request_gnss_reset')
+
+        def publish_fix(self, delay):
+            pose = PoseWithCovarianceStamped()
+            pose.header.frame_id = 'map'
+            pose.header.stamp = (node.get_clock().now() - RosDuration(seconds=delay)).to_msg()
+            pose.pose.pose.position.x = .2
+            pose.pose.covariance[0] = pose.pose.covariance[7] = .01
+            self.gnss_pub.publish(pose)
+
         def pump(self, seconds):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
                 assert process.poll() is None, (tmp_path / 'node.log').read_text()
                 stamp = node.get_clock().now().to_msg()
+                if mode == 'clock':
+                    stamp = Time(nanoseconds=int((100 + time.monotonic() -
+                                                 self.clock_start) * 1e9)).to_msg()
+                    self.clock_pub.publish(Clock(clock=stamp))
+                if mode in ('tf_gap', 'clock'):
+                    frames = [('odom', 'base_link')]
+                    if mode == 'clock':
+                        frames.append(('base_link', 'laser'))
+                    transforms = []
+                    for parent, child in frames:
+                        tf = TransformStamped()
+                        tf.header.frame_id = parent
+                        tf.child_frame_id = child
+                        tf.header.stamp = stamp
+                        tf.transform.rotation.w = 1.
+                        transforms.append(tf)
+                    self.dynamic_tf_pub.publish(TFMessage(transforms=transforms))
                 if self.scans:
                     scan = LaserScan()
                     scan.header.frame_id = 'laser'; scan.header.stamp = self.frozen_scan_stamp or stamp
@@ -100,7 +146,7 @@ def peer(tmp_path, request):
                     scan.angle_min = -math.pi; scan.angle_increment = math.pi / 18
                     scan.angle_max = scan.angle_min + 35 * scan.angle_increment
                     scan.range_min = .1; scan.range_max = 30.
-                    scan.ranges = [self.scan_range] * 36
+                    scan.ranges = self.scan_ranges or [self.scan_range] * 36
                     self.scan_pub.publish(scan)
                 if self.gnss:
                     pose = PoseWithCovarianceStamped()
@@ -137,6 +183,9 @@ def peer(tmp_path, request):
         assert p.client.wait_for_service(timeout_sec=5)
         tf = []
         for parent, child in [('odom', 'base_link'), ('base_link', 'laser'), ('base_link', 'antenna')]:
+            if ((child == 'base_link' and mode in ('tf_gap', 'clock')) or
+                    (child == 'laser' and mode == 'clock')):
+                continue
             t = TransformStamped(); t.header.frame_id = parent; t.child_frame_id = child
             t.header.stamp = node.get_clock().now().to_msg(); t.transform.rotation.w = 1.
             tf.append(t)
@@ -149,6 +198,9 @@ def peer(tmp_path, request):
         m.data = [100 if 1.8 < math.hypot((i % 100 - 50) * .1, (i // 100 - 50) * .1) < 2.1 else 0
                   for i in range(10000)]
         p.map_pub.publish(m)
+        if mode == 'tf_gap':
+            # Leave a window after the map epoch and before the first odometry transform.
+            time.sleep(1.9)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             p.pump(.1)
@@ -275,3 +327,74 @@ def test_continuous_gnss_adds_particles_without_replacing_the_cloud(peer):
         and any(abs(p.position.x) < 0.5 for p in cloud.poses)
         for cloud in peer.clouds
     )
+
+
+@pytest.mark.parametrize('peer', ['stride'], indirect=True)
+def test_reset_waits_for_a_scan_with_valid_sampled_beams(peer):
+    peer.frozen_scan_stamp = peer.last_scan_stamp
+    peer.pump(.12)
+    assert peer.call('only-usable-beams', 2.).accepted
+    peer.frozen_scan_stamp = None
+    peer.scan_ranges = [float('inf'), 1.] * 18
+    peer.pump(.55)
+    assert peer.health[-1].state == LocalizationStatus.UNAVAILABLE
+    assert not peer.results[-1].particles_replaced
+    peer.scan_ranges = [1., float('inf')] * 18
+    peer.pump(.8)
+    assert peer.results[-1].state == GnssResetStatus.SUCCEEDED
+
+
+@pytest.mark.parametrize('peer', ['covariance'], indirect=True)
+def test_planar_covariance_uses_the_ros_yaw_axis(peer):
+    peer.frozen_scan_stamp = peer.last_scan_stamp
+    peer.pump(.12)
+    assert peer.call('yaw-covariance', 2.).accepted
+    peer.frozen_scan_stamp = None
+    peer.scan_range = .2
+    peer.pump(.01)  # One scan whose endpoints are well inside the obstacle ring.
+    peer.scans = False
+    peer.pump(.2)
+    assert peer.results[-1].particles_replaced
+    cov = peer.poses[-1].pose.covariance
+    assert cov[35] > .1
+    for index in (2, 8, 12, 13, 14):
+        assert cov[index] == 0.
+    assert cov[5] == cov[30]
+    assert cov[11] == cov[31]
+
+
+@pytest.mark.parametrize('peer', ['tf_gap'], indirect=True)
+def test_missing_tf_for_an_old_fix_does_not_block_a_new_fix(peer):
+    peer.publish_fix(delay=1.5)
+    peer.pump(.08)
+    assert peer.fusion_updates() == 0
+    peer.publish_fix(delay=0.)
+    peer.pump(.65)
+    assert peer.fusion_updates() == 1
+    peer.pump(.6)
+    assert peer.fusion_updates() == 1
+
+
+@pytest.mark.parametrize('peer', ['clock'], indirect=True)
+def test_pose_and_particles_use_the_configured_ros_clock(peer):
+    peer.pump(.3)
+    scan_sec = peer.health[-1].scan_stamp.sec
+    assert 100 <= scan_sec < 110
+    assert abs(peer.poses[-1].header.stamp.sec - scan_sec) <= 1
+    assert abs(peer.clouds[-1].header.stamp.sec - scan_sec) <= 1
+
+
+@pytest.mark.parametrize('peer', ['range'], indirect=True)
+def test_configured_laser_range_limits_exclude_returns(peer):
+    for distance in (.25, 4.):
+        peer.frozen_scan_stamp = peer.last_scan_stamp
+        peer.pump(.12)
+        last_valid_stamp = peer.health[-1].scan_stamp
+        peer.frozen_scan_stamp = None
+        peer.scan_range = distance
+        peer.pump(.65)
+        assert peer.health[-1].state == LocalizationStatus.UNAVAILABLE
+        assert peer.health[-1].scan_stamp == last_valid_stamp
+        peer.scan_range = 1.
+        peer.pump(.3)
+        assert peer.health[-1].state == LocalizationStatus.TRACKING

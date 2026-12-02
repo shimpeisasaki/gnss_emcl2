@@ -22,16 +22,17 @@ std::optional<GnssObservation> EMcl2Node::takeGnssObservation(double x, double y
   const double floor_variance = sigma_floor_ * sigma_floor_;
   const auto current = now();
   const auto received = Steady::now();
-  while (!gnss_fixes_.empty()) {
-    const auto & fix = gnss_fixes_.front();
+  for (auto it = gnss_fixes_.begin(); it != gnss_fixes_.end();) {
+    const auto & fix = *it;
     const rclcpp::Time stamp(fix.pose->header.stamp, current.get_clock_type());
     if (stamp > scan_time_stamp_ || stamp > current) {
       break;
     }
-    if ((current - stamp).seconds() > gnss_max_age_ ||
+    if ((last_tracked_fix_ && stamp <= last_tracked_fix_->stamp) ||
+      (current - stamp).seconds() > gnss_max_age_ ||
       std::chrono::duration<double>(received - fix.received).count() > gnss_max_age_)
     {
-      gnss_fixes_.pop_front();
+      it = gnss_fixes_.erase(it);
       continue;
     }
 
@@ -39,13 +40,14 @@ std::optional<GnssObservation> EMcl2Node::takeGnssObservation(double x, double y
     try {
       antenna = tf_->lookupTransform(odom_frame_id_, antenna_frame_, stamp);
     } catch (const tf2::TransformException &) {
-      // Wait for odometry at this stamp while the fix remains fresh.
-      break;
+      // Let later fixes proceed while waiting for odometry at this stamp.
+      ++it;
+      continue;
     }
     const double odom_x = antenna.transform.translation.x;
     const double odom_y = antenna.transform.translation.y;
     if (!std::isfinite(odom_x) || !std::isfinite(odom_y)) {
-      gnss_fixes_.pop_front();
+      it = gnss_fixes_.erase(it);
       continue;
     }
 
@@ -77,7 +79,7 @@ std::optional<GnssObservation> EMcl2Node::takeGnssObservation(double x, double y
         cos_yaw * dx + sin_yaw * dy, -sin_yaw * dx + cos_yaw * dy, reliability};
       selected_stamp = stamp;
     }
-    gnss_fixes_.pop_front();
+    it = gnss_fixes_.erase(it);
   }
   last_fused_fix_ = selected_stamp;
   return observation;

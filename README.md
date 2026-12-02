@@ -43,7 +43,8 @@ The supplied parameter YAML uses the cat_robot footprint frame `base_link`.
 Pass `params_file:=/absolute/path/to/params.yaml` for other EMCL2
 configurations. Use a `gnss_emcl2` or `/**` ROS parameter stanza.
 Set `use_sim_time:=true` for a ROS clock supplied by replay. Restart after
-a backward clock jump.
+a backward clock jump. Pose and particle outputs use the node's ROS clock.
+The LiDAR mounting transform is evaluated at the scan timestamp.
 
 One localizer should publish `map → odom` and the localization topics in
 each navigation stack. For comparisons in the same graph, use a distinct
@@ -66,6 +67,10 @@ Names are relative in the executable. Defaults below use the supplied launch.
 
 See the [EMCL2 scan and parameter reference](../emcl2_ros2/emcl2/README.md)
 and [requested GNSS recovery contract](../emcl2_ros2/GNSS_RECOVERY.md).
+Here, `laser_min_range` and `laser_max_range` narrow the range reported by
+each scan. A scan must retain at least one finite, in-range beam after
+`scan_increment` is applied to refresh localization or trigger a pending
+GNSS reset. The pose covariance uses the ROS X, Y and yaw axes.
 The requested reset owns the filter until the attempt ends. Continuous fusion
 pauses for the entire attempt, and only fixes acquired after the attempt are
 eligible for continuous fusion again. The injection scan and subsequent
@@ -109,7 +114,10 @@ reweight the uniform prior over existing particles.
 
 Quality changes influence GNSS continuously through the likelihood and
 covariance. Stale, malformed, duplicate and out-of-order input is rejected
-as part of input validation. A sustained GNSS bias with consistent relative
+as part of input validation. A fix waiting for its timestamped odometry
+transform allows later fixes with available transforms to proceed. Once
+reliability tracking advances past a waiting fix, that fix expires from the
+queue. A sustained GNSS bias with consistent relative
 motion can still appear nominal. The model estimates reliability from motion
 and does not estimate an absolute GNSS bias. These defaults require
 evaluation with calibrated data before hardware use. Set `log_level:=debug`

@@ -30,7 +30,8 @@ class Scan
 
 	Scan & operator=(const Scan & s);
 	int countValidBeams(double * rate = NULL);
-	bool valid(double range);
+	bool valid(double range) const;
+	static bool valid(double range, double minimum, double maximum);
 };
 
 }  // namespace gnss_emcl2

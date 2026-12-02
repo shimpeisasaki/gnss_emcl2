@@ -24,7 +24,6 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <memory>
-#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -34,7 +33,6 @@ namespace gnss_emcl2
 {
 EMcl2Node::EMcl2Node()
 : Node("gnss_emcl2"),
-  ros_clock_(RCL_SYSTEM_TIME),
   init_pf_(false),
   init_request_(false),
   initialpose_receive_(false),
@@ -142,10 +140,15 @@ void EMcl2Node::initPF(void)
 	std::shared_ptr<LikelihoodFieldMap> map = std::move(initMap());
 	std::shared_ptr<OdomModel> om = std::move(initOdometry());
 
-	Scan scan;
+	Scan scan{};
 	this->get_parameter("laser_min_range", scan.range_min_);
 	this->get_parameter("laser_max_range", scan.range_max_);
 	this->get_parameter("scan_increment", scan.scan_increment_);
+	if (scan.scan_increment_ <= 0 || !std::isfinite(scan.range_min_) ||
+	    !std::isfinite(scan.range_max_) || scan.range_min_ < 0.0 ||
+	    scan.range_max_ < scan.range_min_) {
+		throw std::invalid_argument("require positive scan_increment and finite ordered laser range limits");
+	}
 
 	Pose init_pose;
 	this->get_parameter("initial_pose_x", init_pose.x_);
@@ -197,6 +200,7 @@ void EMcl2Node::receiveMap(const nav_msgs::msg::OccupancyGrid::ConstSharedPtr ms
 	health_.invalidate();
 	clearGnssFusion();
 	last_sensor_update_scan_ns_ = 0;
+	scan_receive_ = false;
 	map_ = *msg;
 	map_receive_ = true;
 	RCLCPP_INFO(get_logger(), "Received map.");
@@ -208,23 +212,19 @@ void EMcl2Node::cbScan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
 {
 	const rclcpp::Time stamp(msg->header.stamp, get_clock()->get_clock_type());
 	const double age = (now() - stamp).seconds();
-	const bool has_return = std::any_of(msg->ranges.begin(), msg->ranges.end(),
-	  [&msg](float r) {
-		return std::isfinite(r) && r >= msg->range_min && r <= msg->range_max;
-	  });
+	if (!init_pf_) {
+		return;
+	}
 	if (stamp.nanoseconds() <= 0 || age < -0.1 || age > scan_max_age_ ||
-	    (scan_receive_ && stamp.nanoseconds() <= scan_time_stamp_.nanoseconds()) ||
-	    msg->header.frame_id.empty() || !has_return) {
+	    stamp.nanoseconds() <= scan_time_stamp_.nanoseconds() ||
+	    msg->header.frame_id.empty() || !pf_->setScan(*msg)) {
 		RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
 		  "Ignoring stale/future/out-of-order/invalid scan (age %.3f s)", age);
 		return;
 	}
-	if (init_pf_) {
-		scan_receive_ = true;
-		scan_time_stamp_ = msg->header.stamp;
-		scan_frame_id_ = msg->header.frame_id;
-		pf_->setScan(msg);
-	}
+	scan_receive_ = true;
+	scan_time_stamp_ = stamp;
+	scan_frame_id_ = msg->header.frame_id;
 }
 
 void EMcl2Node::initialPoseReceived(
@@ -301,7 +301,8 @@ void EMcl2Node::loop(void)
 
 		if (scan_time_stamp_.nanoseconds() != last_sensor_update_scan_ns_) {
 			bool replaced = false;
-			if (active_reset_ && !reset_msg_.particles_replaced) {
+			if (active_reset_ && !reset_msg_.particles_replaced &&
+			    scan_time_stamp_.nanoseconds() > reset_scan_after_ns_) {
 				replaced = applyGnssReset();
 			}
 			const auto observation = use_gnss_fusion_ && !active_reset_ ?
@@ -310,6 +311,7 @@ void EMcl2Node::loop(void)
 			if (pf_->sensorUpdate(
 				lx, ly, lt, inv, observation ? &*observation : nullptr, gnss_params_, gnss_update))
 			{
+				last_sensor_update_scan_ns_ = scan_time_stamp_.nanoseconds();
 				if (gnss_update) {
 					injectGnssParticles(pf_->particles_, *observation,
 						gnss_update->injection_probability, map_, random_);
@@ -325,7 +327,6 @@ void EMcl2Node::loop(void)
 				health_.invalidate();
 				setHealth(Health::UNAVAILABLE, "scan has no usable beams");
 			}
-			last_sensor_update_scan_ns_ = scan_time_stamp_.nanoseconds();
 		}
 
 		double x_var, y_var, t_var, xy_cov, yt_cov, tx_cov;
@@ -360,18 +361,18 @@ void EMcl2Node::publishPose(
 {
 	geometry_msgs::msg::PoseWithCovarianceStamped p;
 	p.header.frame_id = global_frame_id_;
-	p.header.stamp = ros_clock_.now();
+	p.header.stamp = now();
 	p.pose.pose.position.x = x;
 	p.pose.pose.position.y = y;
 	p.pose.covariance[6 * 0 + 0] = x_dev;
 	p.pose.covariance[6 * 1 + 1] = y_dev;
-	p.pose.covariance[6 * 2 + 2] = t_dev;
+	p.pose.covariance[6 * 5 + 5] = t_dev;
 	p.pose.covariance[6 * 0 + 1] = xy_cov;
 	p.pose.covariance[6 * 1 + 0] = xy_cov;
-	p.pose.covariance[6 * 0 + 2] = tx_cov;
-	p.pose.covariance[6 * 2 + 0] = tx_cov;
-	p.pose.covariance[6 * 1 + 2] = yt_cov;
-	p.pose.covariance[6 * 2 + 1] = yt_cov;
+	p.pose.covariance[6 * 0 + 5] = tx_cov;
+	p.pose.covariance[6 * 5 + 0] = tx_cov;
+	p.pose.covariance[6 * 1 + 5] = yt_cov;
+	p.pose.covariance[6 * 5 + 1] = yt_cov;
 
 	tf2::Quaternion q;
 	q.setRPY(0, 0, t);
@@ -414,7 +415,7 @@ void EMcl2Node::publishOdomFrame(double x, double y, double t)
 void EMcl2Node::publishParticles(void)
 {
 	geometry_msgs::msg::PoseArray cloud_msg;
-	cloud_msg.header.stamp = ros_clock_.now();
+	cloud_msg.header.stamp = now();
 	cloud_msg.header.frame_id = global_frame_id_;
 	cloud_msg.poses.resize(pf_->particles_.size());
 
@@ -471,7 +472,7 @@ bool EMcl2Node::getLidarPose(double & x, double & y, double & yaw, bool & inv)
 {
 	geometry_msgs::msg::PoseStamped ident;
 	ident.header.frame_id = scan_frame_id_;
-	ident.header.stamp = ros_clock_.now();
+	ident.header.stamp = scan_time_stamp_;
 	tf2::toMsg(tf2::Transform::getIdentity(), ident.pose);
 
 	geometry_msgs::msg::PoseStamped lidar_pose;

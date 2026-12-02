@@ -35,7 +35,7 @@ class Mcl
 
 	void initialize(double x, double y, double t);
 
-	void setScan(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg);
+	bool setScan(const sensor_msgs::msg::LaserScan & msg);
 	void meanPose(
 	  double & x_mean, double & y_mean, double & t_mean, double & x_var, double & y_var,
 	  double & t_var, double & xy_cov, double & yt_cov, double & tx_cov);
@@ -59,6 +59,10 @@ class Mcl
 
 	std::shared_ptr<OdomModel> odom_model_;
 	std::shared_ptr<LikelihoodFieldMap> map_;
+
+      private:
+	double laser_min_range_ = 0.0;
+	double laser_max_range_ = 100000000.0;
 };
 
 }  // namespace gnss_emcl2
